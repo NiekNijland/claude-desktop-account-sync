@@ -2,7 +2,7 @@
 
 [![Tests](https://github.com/NiekNijland/claude-desktop-account-sync/actions/workflows/test.yml/badge.svg)](https://github.com/NiekNijland/claude-desktop-account-sync/actions/workflows/test.yml)
 
-Keep the Claude desktop app's **Code sessions** (and optionally **scheduled tasks**) in step between several accounts on one Mac.
+Keep the Claude desktop app's **Code sessions** (and optionally **scheduled tasks** and **built-in browser logins**) in step between several accounts on one Mac.
 
 The desktop app stores the sidebar list per account, so a session started under account A is missing under account B, even though the transcripts in `~/.claude/projects` are shared. Scheduled tasks have the same problem: the task files are shared, but each account has its own list of schedules.
 
@@ -22,6 +22,27 @@ For every organisation that more than one account belongs to, the folders `claud
 - A session file, or any `scheduled-tasks.json` of the group, modified in the last 2 seconds makes that round skip it, so a half-written file is not copied around.
 
 Symlinking the folders together does not work: the app fails with `ENOTDIR` and keeps sessions only in memory.
+
+## Browser logins
+
+The app's built-in browser keeps one cookie jar for all accounts, but switching accounts signs you out first, and signing out clears that jar. Afterwards the app offers to import cookies from Chrome again, which only helps if Chrome is up to date.
+
+With browser sync on, the tool keeps a snapshot of the jar and merges it back:
+
+- When the jar has changed, the agent copies `Partitions/launch-preview-cowork-shared/Cookies` to `claude-account-sync-browser/Cookies` (folder `700`, file `600`, next to the session folder). It uses SQLite's backup API, so the copy is consistent while the app runs.
+- It counts a wipe when fewer than 30% of the sites in the snapshot (at least 3) still have any of their cookies. A cookie only counts as still there when its creation time matches, so cookies that sites set again after the sign-out don't hide a wipe. Logging out of one site is not a wipe.
+- On a wipe it shows a notification, logs it, and stops updating the snapshot.
+- The app only reads the jar at startup, so the merge waits until Claude and its helper processes have quit. Quit (⌘Q) and reopen Claude: the agent watches for the quit for 45 seconds of every minute and usually restores within a second. If you reopen in the gap and still see no logins, quit once more. Cookies you set after the switch win over older ones from the snapshot.
+- Only persistent, unexpired cookies are restored, and never those for `claude.ai`, `claude.com` or `anthropic.com`. The jar as it was before the merge is kept as `Cookies.before-restore`. If the jar is locked, the merge is tried again next round; an unreadable snapshot or a changed cookie format drops the snapshot instead.
+- Cookies stay encrypted with the app's own Keychain key (`Claude Safe Storage`, the same for every account). The tool never decrypts them.
+- If the agent has not run for a week (stopped, uninstalled), the next round takes a fresh snapshot instead of comparing against the old one, so old logouts are not undone.
+
+```bash
+claude-account-sync browser-on    # take the first snapshot; the agent keeps it current
+claude-account-sync browser-off   # stop, and delete the snapshots
+```
+
+If you clear the browser's data on purpose, a quit brings it back. Run `browser-off` first (and `browser-on` again afterwards). Logins that live in a site's localStorage instead of cookies are not covered. `uninstall` leaves the snapshots; `browser-off` deletes them.
 
 ## Install
 
@@ -43,7 +64,7 @@ cd claude-desktop-account-sync
 ./claude-account-sync install
 ```
 
-`install` is guided: it shows your accounts and what would change, offers to keep scheduled tasks in sync, offers to merge task lists that differ (nothing is lost), and asks before it installs the launch agent. `--yes` accepts all defaults. The agent runs every minute; new accounts are picked up automatically. After `git pull`, run `install` again to update the installed copy.
+`install` is guided: it shows your accounts and what would change, offers to keep scheduled tasks in sync, offers to merge task lists that differ (nothing is lost), offers browser sync (off unless you say yes, also with `--yes`), and asks before it installs the launch agent. `--yes` accepts all defaults. The agent runs every minute; new accounts are picked up automatically. After `git pull`, run `install` again to update the installed copy.
 
 Sign in with both accounts in the Claude desktop app, and open the Code tab once with each, before you install.
 
@@ -51,7 +72,7 @@ Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB).
 
 ## Usage
 
-`claude-account-sync [sync|check|install|uninstall] [options]`; `sync` is the default. `check` only describes your accounts and what a sync would change.
+`claude-account-sync [sync|check|install|uninstall|browser-on|browser-off] [options]`; `sync` is the default. `check` only describes your accounts and what a sync would change. Browser sync runs as part of `sync` once `browser-on` has created its folder, so the Homebrew service needs no extra flag.
 
 | Flag | Effect |
 | --- | --- |
@@ -70,6 +91,7 @@ Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB).
 - A scheduled task created on both accounts at the same moment loses one of them (newest file wins).
 - Deleting your last scheduled task on one account is undone by the next sync, because an empty list never overwrites a populated one.
 - A deleted session id stays deleted: if a session with that id turns up again, it is moved to the trash.
+- Browser sync depends on the app's cookie format and on where it keeps the jar. If the format version changes, the tool skips the merge and starts a fresh snapshot.
 - The launch agent starts the script through its `env python3` shebang with `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, so any Python 3.9+ on those paths works (Homebrew first, then the system one).
 
 ## Tests

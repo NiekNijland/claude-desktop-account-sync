@@ -8,6 +8,10 @@ Accounts that belong to the same organisation get the same <org> folder name,
 so this tool syncs those folders with each other. Transcripts live outside
 that folder (~/.claude/projects) and are already shared.
 
+Switching accounts also clears the cookies of the app's built-in browser. With
+browser sync on (`browser-on`), the tool keeps a snapshot of those cookies and
+merges it back the next time the app quits.
+
 This uses an undocumented on-disk format and may break after an app update.
 """
 import argparse
@@ -18,14 +22,16 @@ import json
 import os
 import plistlib
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 LABEL = "io.github.claude-account-sync"
 INSTALLED_BIN = Path.home() / ".local/bin/claude-account-sync"
 AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -35,6 +41,19 @@ SCHEDULES = "scheduled-tasks.json"
 RECENT_SECONDS = 2
 TRASH_DAYS = 30
 MAX_LOG_BYTES = 1_000_000
+
+BROWSER_STORE = "claude-account-sync-browser"
+BROWSER_JAR = "Partitions/launch-preview-cowork-shared"
+APP_PROCESSES = ("/Claude.app/Contents/MacOS/Claude", "/Claude.app/Contents/Frameworks/Claude Helper")
+OWN_DOMAINS = ("claude.ai", "claude.com", "anthropic.com")
+COOKIE_KEY = ("host_key", "top_frame_site_key", "has_cross_site_ancestor", "name", "path",
+              "source_scheme", "source_port")
+WIPE_OVERLAP = 0.3
+MIN_SITES = 3
+QUIT_WAIT = 45
+STALE_SECONDS = 7 * 86400
+SQLITE_TIMEOUT = 5
+CHROME_EPOCH_OFFSET = 11644473600
 
 
 def say(msg):
@@ -85,14 +104,268 @@ def last_run(task):
     return 0
 
 
+def own_host(host):
+    host = host.lstrip(".").lower()
+    return any(host == d or host.endswith("." + d) for d in OWN_DOMAINS)
+
+
+def site_of(host):
+    return ".".join(host.lstrip(".").lower().split(".")[-2:])
+
+
+def chrome_now():
+    return int((time.time() + CHROME_EPOCH_OFFSET) * 1_000_000)
+
+
+def sqlite_uri(path, mode):
+    return f"file:{quote(str(path))}?mode={mode}"
+
+
+def app_running():
+    """True while the desktop app or one of its helpers (the cookie store lives in one) runs."""
+    out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True).stdout
+    return any(any(part in line for part in APP_PROCESSES) for line in out.splitlines())
+
+
+def notify(message):
+    script = f"display notification {json.dumps(message)} with title \"claude-account-sync\""
+    try:
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        warn(f"could not show a notification: {error}")
+        return
+    if result.returncode != 0:
+        warn(f"could not show a notification: {result.stderr.strip()}")
+
+
+class FormatChanged(Exception):
+    pass
+
+
+class BrowserSync:
+    """Snapshot the built-in browser's cookies; merge them back after a wipe.
+
+    Signing out of the app (which an account switch does) clears the browser
+    pane's cookie jar while the app runs. The app only reads the jar at
+    startup, so the snapshot is merged back once the app has quit. Cookies stay
+    encrypted with the app's own Keychain key; nothing is decrypted.
+    """
+
+    def __init__(self, app_dir, dry_run=False, verbose=False, running=app_running, notify=notify, wait=0):
+        self.cookies = app_dir / BROWSER_JAR / "Cookies"
+        self.store = app_dir / BROWSER_STORE
+        self.snapshot = self.store / "Cookies"
+        self.before_restore = self.store / "Cookies.before-restore"
+        self.pending = self.store / "pending"
+        self.checked = self.store / "checked"
+        self.lock_path = app_dir / f".{BROWSER_STORE}.lock"
+        self.dry_run = dry_run
+        self.verbose = verbose
+        self.running = running
+        self.notify = notify
+        self.wait = wait
+
+    @property
+    def enabled(self):
+        return self.store.is_dir()
+
+    def act(self, msg):
+        say(("[dry-run] " if self.dry_run else "") + msg)
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Yield True if this process holds the browser lock (always True in a dry run)."""
+        if self.dry_run:
+            yield True
+            return
+        with open(self.lock_path, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+
+    def entries(self, path):
+        """(key..., creation_utc) of the persistent, unexpired cookies outside Claude's own domains."""
+        now = chrome_now()
+        with contextlib.closing(sqlite3.connect(sqlite_uri(path, "ro"), uri=True, timeout=SQLITE_TIMEOUT)) as db:
+            rows = db.execute(f"SELECT {', '.join(COOKIE_KEY)}, creation_utc, expires_utc, has_expires "
+                              "FROM cookies WHERE is_persistent = 1").fetchall()
+        return {r[:-2] for r in rows if not own_host(r[0]) and not (r[-1] and r[-2] < now)}
+
+    def copy_db(self, src, dst):
+        for stale in self.store.glob(".*.tmp"):
+            if time.time() - stale.stat().st_mtime > 3600:
+                stale.unlink(missing_ok=True)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+        tmp.unlink(missing_ok=True)
+        old_umask = os.umask(0o077)
+        try:
+            with contextlib.closing(sqlite3.connect(sqlite_uri(src, "ro"), uri=True, timeout=SQLITE_TIMEOUT)) as source, \
+                    contextlib.closing(sqlite3.connect(tmp)) as target:
+                source.backup(target)
+            tmp.chmod(0o600)
+            os.replace(tmp, dst)
+        finally:
+            os.umask(old_umask)
+            tmp.unlink(missing_ok=True)
+
+    def wiped(self):
+        """A wipe: most sites in the snapshot have none of their cookies left.
+
+        A cookie only counts as kept when its creation time matches too; the
+        cookies sites set again after a wipe get a new one.
+        """
+        if not self.snapshot.exists():
+            return False
+        saved = self.entries(self.snapshot)
+        sites = {site_of(e[0]) for e in saved}
+        if len(sites) < MIN_SITES:
+            return False
+        kept = {site_of(e[0]) for e in saved & self.entries(self.cookies)}
+        return len(kept) / len(sites) < WIPE_OVERLAP
+
+    def stale(self):
+        """The agent was off for days, so the snapshot no longer says what a wipe took."""
+        return not self.checked.exists() or time.time() - self.checked.stat().st_mtime > STALE_SECONDS
+
+    def take_snapshot(self, force=False):
+        if not force and self.snapshot.exists() and self.snapshot.stat().st_mtime >= self.cookies.stat().st_mtime:
+            return
+        if self.dry_run:
+            self.act("update the browser cookie snapshot")
+            return
+        self.copy_db(self.cookies, self.snapshot)
+        if self.verbose:
+            say(f"browser cookie snapshot updated ({len(self.entries(self.snapshot))} cookies)")
+
+    def merge(self):
+        """Merge the snapshot into the jar; a cookie the jar has updated since wins."""
+        with contextlib.closing(sqlite3.connect(sqlite_uri(self.cookies, "rw"), uri=True, timeout=SQLITE_TIMEOUT)) as db:
+            db.create_function("own_host", 1, own_host, deterministic=True)
+            db.execute("ATTACH DATABASE ? AS snap", (sqlite_uri(self.snapshot, "ro"),))
+            version = "SELECT value FROM {}.meta WHERE key = 'version'"
+            if db.execute(version.format("main")).fetchone() != db.execute(version.format("snap")).fetchone():
+                raise FormatChanged("the cookie database format changed since the snapshot")
+            live = [r[1] for r in db.execute("PRAGMA main.table_info(cookies)")]
+            saved = {r[1] for r in db.execute("PRAGMA snap.table_info(cookies)")}
+            columns = ", ".join(c for c in live if c in saved)
+            same_key = " AND ".join(f"m.{c} = s.{c}" for c in COOKIE_KEY)
+            with db:
+                cursor = db.execute(
+                    f"INSERT OR REPLACE INTO main.cookies ({columns}) SELECT {columns} FROM snap.cookies s "
+                    "WHERE s.is_persistent = 1 AND NOT own_host(s.host_key) "
+                    "AND (s.has_expires = 0 OR s.expires_utc > ?) "
+                    f"AND NOT EXISTS (SELECT 1 FROM main.cookies m WHERE {same_key} "
+                    "AND m.last_update_utc >= s.last_update_utc)", (chrome_now(),))
+            return cursor.rowcount
+
+    def restore(self):
+        try:
+            self.copy_db(self.cookies, self.before_restore)
+            count = self.merge()
+        except sqlite3.OperationalError as error:
+            if "locked" in str(error) or "busy" in str(error):
+                warn(f"could not restore the browser cookies yet: {error}; trying again next round")
+                return
+            warn(f"not restoring the browser cookies: {error}; taking a fresh snapshot instead")
+            self.snapshot.unlink(missing_ok=True)
+        except (FormatChanged, sqlite3.Error) as error:
+            warn(f"not restoring the browser cookies: {error}; taking a fresh snapshot instead")
+            self.snapshot.unlink(missing_ok=True)
+        else:
+            say(f"restored {count} browser cookies")
+        self.pending.unlink(missing_ok=True)
+
+    def restore_after_quit(self):
+        if not self.pending.exists():
+            self.act("browser logins were cleared (account switch?); they come back when Claude quits")
+            if self.dry_run:
+                return
+            self.pending.touch()
+            self.notify("Browser logins were cleared by the account switch. Quit and reopen Claude to get them back.")
+        if self.dry_run:
+            return
+        deadline = time.monotonic() + self.wait
+        while self.running():
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(1)
+        self.restore()
+
+    def run(self):
+        if not self.enabled or not self.cookies.exists():
+            return
+        with self.locked() as mine:
+            if not mine:
+                return
+            if not self.dry_run:
+                self.store.chmod(0o700)
+            if self.pending.exists() and not self.snapshot.exists():
+                warn("a browser restore was pending but its snapshot is gone; taking a fresh one")
+                if not self.dry_run:
+                    self.pending.unlink(missing_ok=True)
+                self.take_snapshot(force=True)
+            elif self.pending.exists():
+                self.restore_after_quit()
+            elif self.stale():
+                self.take_snapshot(force=True)
+            elif self.wiped():
+                self.restore_after_quit()
+            else:
+                self.take_snapshot()
+            if not self.dry_run:
+                self.checked.touch()
+
+    def turn_on(self):
+        if self.dry_run:
+            self.act(f"create {self.store} and take a first snapshot")
+            return
+        self.store.mkdir(mode=0o700, exist_ok=True)
+        self.store.chmod(0o700)
+        if not self.cookies.exists():
+            say("Browser sync is on. The browser pane has no cookies yet; the first snapshot follows once it has.")
+            return
+        with self.locked() as mine:
+            if not mine:
+                sys.exit("The sync agent is busy with the browser cookies; try again in a minute.")
+            if self.pending.exists():
+                say("Browser sync is on; a restore is waiting for Claude to quit, so the snapshot stays as it is.")
+                return
+            self.take_snapshot(force=True)
+            self.checked.touch()
+        say(f"Browser sync is on; the snapshot holds {len(self.entries(self.snapshot))} cookies.")
+
+    def turn_off(self):
+        if self.dry_run:
+            self.act(f"remove {self.store}")
+            return
+        try:
+            shutil.rmtree(self.store)
+        except FileNotFoundError:
+            pass
+        self.lock_path.unlink(missing_ok=True)
+        say("Browser sync is off and its snapshots are deleted.")
+
+    def describe(self):
+        if not self.enabled:
+            return "Browser sync is off (turn it on with 'claude-account-sync browser-on')."
+        if not self.snapshot.exists():
+            return "Browser sync is on; no snapshot yet."
+        state = "a restore is waiting for Claude to quit" if self.pending.exists() else "no restore pending"
+        return f"Browser sync is on; the snapshot holds {len(self.entries(self.snapshot))} cookies, {state}."
+
+
 class Syncer:
-    def __init__(self, root, dry_run=False, verbose=False, schedules=False, union=False):
+    def __init__(self, root, dry_run=False, verbose=False, schedules=False, union=False, browser=True):
         self.root = root
         self.trash = root.parent / "claude-code-sessions-sync-trash"
         self.dry_run = dry_run
         self.verbose = verbose
         self.schedules = schedules or union
         self.union = union
+        self.browser = browser
 
     def act(self, msg):
         say(("[dry-run] " if self.dry_run else "") + msg)
@@ -196,11 +469,13 @@ class Syncer:
     def run(self):
         if not self.root.is_dir():
             sys.exit(f"{self.root} not found. Is the Claude desktop app installed?")
+        lock = None
         if not self.dry_run:
             lock = open(self.root.parent / ".claude-account-sync.lock", "w")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
+                lock.close()
                 sys.exit("Another sync is already running.")
         groups = org_dirs(self.root)
         if not groups and (self.verbose or self.dry_run):
@@ -213,6 +488,17 @@ class Syncer:
             except OSError as error:
                 warn(f"skipping a round: {error}")
         self.prune_trash()
+        if lock is not None:
+            lock.close()
+        if not self.browser:
+            return
+        # Waiting for the app to quit happens outside the session lock, and only
+        # when launchd started this run: other runs never block on it.
+        wait = QUIT_WAIT if os.getppid() == 1 else 0
+        try:
+            BrowserSync(self.root.parent, self.dry_run, self.verbose, wait=wait).run()
+        except (OSError, sqlite3.Error) as error:
+            warn(f"skipping browser sync this round: {error}")
 
 
 def rotate_log():
@@ -266,7 +552,8 @@ def uninstall(dry_run):
     launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
     AGENT_PLIST.unlink(missing_ok=True)
     INSTALLED_BIN.unlink(missing_ok=True)
-    say(f"Removed the launch agent and the installed script. The log ({LOG_FILE}) and the trash folder stay.")
+    say(f"Removed the launch agent and the installed script. The log ({LOG_FILE}) and the trash folder stay; "
+        "run 'claude-account-sync browser-off' to delete the browser cookie snapshots.")
 
 
 def ask(question, default=True, assume_yes=False):
@@ -307,10 +594,14 @@ def check(root):
                 say(f"  {account[:8]}: {len(names)} scheduled tasks")
     pending = io.StringIO()
     with contextlib.redirect_stdout(pending):
-        Syncer(root, dry_run=True, schedules=True).run()
+        Syncer(root, dry_run=True, schedules=True, browser=False).run()
     say(f"A sync would change {len(pending.getvalue().splitlines())} files right now.")
     if differ:
         say("The accounts have different scheduled tasks.")
+    try:
+        say(BrowserSync(root.parent).describe())
+    except (OSError, sqlite3.Error) as error:
+        say(f"Browser sync: could not read the snapshot ({error}).")
     return groups, differ
 
 
@@ -319,7 +610,14 @@ def guided_install(root, schedules, assume_yes):
     has_schedules = any(schedule_ids(dirs) for dirs in groups.values())
     schedules = schedules or (has_schedules and ask("Also keep scheduled tasks in sync?", assume_yes=assume_yes))
     if schedules and differ and ask("Merge the task lists into one now? Nothing is lost; originals go to the trash folder.", assume_yes=assume_yes):
-        Syncer(root, union=True).run()
+        Syncer(root, union=True, browser=False).run()
+    browser = BrowserSync(root.parent)
+    if not browser.enabled and ask("Also bring back the built-in browser's logins after an account switch?",
+                                   default=False, assume_yes=assume_yes):
+        try:
+            browser.turn_on()
+        except (OSError, sqlite3.Error) as error:
+            warn(f"could not turn on browser sync: {error}")
     if not ask("Install the launch agent (syncs every minute)?", assume_yes=assume_yes):
         return
     install(root, schedules, dry_run=False)
@@ -327,7 +625,7 @@ def guided_install(root, schedules, assume_yes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", nargs="?", choices=["sync", "check", "install", "uninstall"], default="sync")
+    parser.add_argument("command", nargs="?", choices=["sync", "check", "install", "uninstall", "browser-on", "browser-off"], default="sync")
     parser.add_argument("-n", "--dry-run", action="store_true", help="only print what would change")
     parser.add_argument("-v", "--verbose", action="store_true")
     parser.add_argument("--schedules", action="store_true", help="also sync scheduled-tasks.json (newest file wins)")
@@ -347,6 +645,12 @@ def main():
         guided_install(args.root, args.schedules, args.yes)
     elif args.command == "uninstall":
         uninstall(args.dry_run)
+    elif args.command in ("browser-on", "browser-off"):
+        browser = BrowserSync(args.root.parent, args.dry_run, args.verbose)
+        try:
+            browser.turn_on() if args.command == "browser-on" else browser.turn_off()
+        except (OSError, sqlite3.Error) as error:
+            sys.exit(f"{args.command} failed: {error}")
     else:
         if not args.dry_run:
             rotate_log()
