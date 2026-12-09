@@ -10,7 +10,8 @@ that folder (~/.claude/projects) and are already shared.
 
 Switching accounts also clears the cookies of the app's built-in browser. With
 browser sync on (`browser-on`), the tool keeps a snapshot of those cookies and
-merges it back the next time the app quits.
+merges it back: it restarts the app once you are signed in again and no Code
+session is busy (or merges at the next quit, whichever comes first).
 
 This uses an undocumented on-disk format and may break after an app update.
 """
@@ -21,7 +22,9 @@ import io
 import json
 import os
 import plistlib
+import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -31,7 +34,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 LABEL = "io.github.claude-account-sync"
 INSTALLED_BIN = Path.home() / ".local/bin/claude-account-sync"
 AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -53,6 +56,15 @@ MIN_SITES = 3
 QUIT_WAIT = 45
 STALE_SECONDS = 7 * 86400
 SQLITE_TIMEOUT = 5
+APP_BUNDLE_ID = "com.anthropic.claudefordesktop"
+APP_LOG_DIR = Path.home() / "Library/Logs/Claude"
+LOGIN_SETTLE_SECONDS = 15
+BUSY_TURN_SECONDS = 2 * 3600
+RESTART_EVERY_SECONDS = 600
+MAX_RESTARTS = 3
+QUIT_TIMEOUT = 120
+USER_IDLE_SECONDS = 120
+REOPEN_WITHIN_SECONDS = 600
 CHROME_EPOCH_OFFSET = 11644473600
 
 
@@ -127,6 +139,103 @@ def app_running():
     return any(any(part in line for part in APP_PROCESSES) for line in out.splitlines())
 
 
+def app_main_pid():
+    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if comm.strip().endswith(APP_PROCESSES[0]) and pid.isdigit():
+            return int(pid)
+    return None
+
+
+def quit_app():
+    """Ask the app to quit the way a normal quit does (SIGTERM; no Automation permission needed)."""
+    pid = app_main_pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def open_app():
+    """Open the app; True when `open` says it did."""
+    try:
+        result = subprocess.run(["open", "-b", APP_BUNDLE_ID], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        warn(f"could not open Claude: {error}")
+        return False
+    if result.returncode != 0:
+        warn(f"could not open Claude: {result.stderr.strip()}")
+        return False
+    return True
+
+
+def user_idle_seconds():
+    """Seconds since the last keyboard or mouse input, or 0 when unknown."""
+    try:
+        out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    match = re.search(r'"HIDIdleTime" = (\d+)', out)
+    return int(match.group(1)) / 1e9 if match else 0
+
+
+def log_time(line):
+    try:
+        return time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        return None
+
+
+def app_state(lines, now):
+    """From the app's own log: (signed in?, seconds since the last sign-in change, a Code turn is open?).
+
+    A turn opens with "Mapping internal session X to CLI session" and closes with
+    "Query completed for session X". A turn left open for hours counts as
+    closed: an interrupted turn may never log its end.
+    """
+    signed_in, changed_at, opened, closed = None, None, {}, {}
+    for index, line in enumerate(lines):
+        if "Login-state transition" in line:
+            match = re.search(r"loggedOut: \w+ → (\w+)", line)
+            if match:
+                signed_in, changed_at = match.group(1) == "false", log_time(line)
+        elif (match := re.search(r"Mapping internal session (local_[\w-]+) to CLI session", line)):
+            opened[match.group(1)] = (index, log_time(line))
+        elif (match := re.search(r"Query completed for session (local_[\w-]+)", line)):
+            closed[match.group(1)] = index
+    busy = any(index > closed.get(session, -1) and at is not None and now - at < BUSY_TURN_SECONDS
+               for session, (index, at) in opened.items())
+    since = None if changed_at is None else now - changed_at
+    return signed_in, since, busy
+
+
+def app_log_lines(log_dir):
+    """The app's log, oldest first: main.log, main1.log, and older files until one has a sign-in change."""
+    chunks, found = [], False
+    for index in range(10):
+        try:
+            text = (log_dir / ("main.log" if index == 0 else f"main{index}.log")).read_text(encoding="utf-8",
+                                                                                          errors="replace")
+        except OSError:
+            break
+        chunks.append(text.splitlines())
+        found = found or "Login-state transition" in text
+        if index >= 1 and found:
+            break
+    return [line for chunk in reversed(chunks) for line in chunk]
+
+
+def app_ready_to_restart(log_dir=APP_LOG_DIR, idle=user_idle_seconds):
+    """Signed in for a while, no Code turn open, and the user away from keyboard and mouse."""
+    signed_in, since, busy = app_state(app_log_lines(log_dir), time.time())
+    if not signed_in or since is None or since < LOGIN_SETTLE_SECONDS or busy:
+        return False
+    return idle() >= USER_IDLE_SECONDS
+
+
 def notify(message):
     script = f"display notification {json.dumps(message)} with title \"claude-account-sync\""
     try:
@@ -151,19 +260,27 @@ class BrowserSync:
     encrypted with the app's own Keychain key; nothing is decrypted.
     """
 
-    def __init__(self, app_dir, dry_run=False, verbose=False, running=app_running, notify=notify, wait=0):
+    def __init__(self, app_dir, dry_run=False, verbose=False, running=app_running, notify=notify, wait=0,
+                 auto_restart=False, ready=app_ready_to_restart, quit_app=quit_app, open_app=open_app):
         self.cookies = app_dir / BROWSER_JAR / "Cookies"
         self.store = app_dir / BROWSER_STORE
         self.snapshot = self.store / "Cookies"
         self.before_restore = self.store / "Cookies.before-restore"
         self.pending = self.store / "pending"
         self.checked = self.store / "checked"
+        self.last_restart = self.store / "last-restart"
+        self.restarts = self.store / "restarts"
+        self.reopen = self.store / "reopen"
         self.lock_path = app_dir / f".{BROWSER_STORE}.lock"
         self.dry_run = dry_run
         self.verbose = verbose
         self.running = running
         self.notify = notify
         self.wait = wait
+        self.auto_restart = auto_restart
+        self.ready = ready
+        self.quit_app = quit_app
+        self.open_app = open_app
 
     @property
     def enabled(self):
@@ -262,6 +379,7 @@ class BrowserSync:
             return cursor.rowcount
 
     def restore(self):
+        """Merge the snapshot into the jar; clears `pending` unless the merge should be retried."""
         try:
             self.copy_db(self.cookies, self.before_restore)
             count = self.merge()
@@ -277,22 +395,80 @@ class BrowserSync:
         else:
             say(f"restored {count} browser cookies")
         self.pending.unlink(missing_ok=True)
+        self.restarts.unlink(missing_ok=True)
+
+    def restart_count(self):
+        try:
+            return int(self.restarts.read_text().strip() or 0)
+        except (OSError, ValueError):
+            return 0
+
+    def may_restart(self):
+        if not self.auto_restart or self.restart_count() >= MAX_RESTARTS:
+            return False
+        if self.last_restart.exists() and time.time() - self.last_restart.stat().st_mtime < RESTART_EVERY_SECONDS:
+            return False
+        return self.ready()
+
+    def restart(self):
+        """Quit the app, merge the snapshot, open the app again."""
+        count = self.restart_count() + 1
+        say(f"restarting Claude to bring back the browser logins (attempt {count} of {MAX_RESTARTS})")
+        self.restarts.write_text(str(count))
+        self.last_restart.touch()
+        self.reopen.touch()
+        self.quit_app()
+        deadline = time.monotonic() + QUIT_TIMEOUT
+        while self.running():
+            if time.monotonic() >= deadline:
+                warn("Claude did not quit in time; it is opened again once it has")
+                if count >= MAX_RESTARTS:
+                    self.notify("Claude could not bring back the browser logins by itself. "
+                                "Quit and reopen Claude to try again.")
+                return
+            time.sleep(0.5)
+        self.finish_restart()
+
+    def finish_restart(self):
+        """The app is closed after our quit: merge if still needed, then open it again."""
+        try:
+            if self.pending.exists():
+                self.restore()
+        finally:
+            if self.open_app():
+                self.reopen.unlink(missing_ok=True)
+        if not self.pending.exists():
+            self.restarts.unlink(missing_ok=True)
+        elif self.restart_count() >= MAX_RESTARTS:
+            self.notify("Claude could not bring back the browser logins by itself. Quit and reopen Claude to try again.")
+
+    def reopen_due(self):
+        return self.reopen.exists() and time.time() - self.reopen.stat().st_mtime < REOPEN_WITHIN_SECONDS
 
     def restore_after_quit(self):
         if not self.pending.exists():
-            self.act("browser logins were cleared (account switch?); they come back when Claude quits")
+            self.act("browser logins were cleared (account switch?); bringing them back")
             if self.dry_run:
                 return
             self.pending.touch()
-            self.notify("Browser logins were cleared by the account switch. Quit and reopen Claude to get them back.")
+            self.notify("Browser logins were cleared by the account switch. Claude restarts by itself to bring them "
+                        "back once you are signed in and no session is busy.")
         if self.dry_run:
             return
         deadline = time.monotonic() + self.wait
-        while self.running():
+        next_check = 0
+        while True:
+            if not self.running():
+                self.restore()
+                return
+            if time.monotonic() >= next_check:
+                next_check = time.monotonic() + 10
+                if self.may_restart():
+                    self.restart()
+                    return
             if time.monotonic() >= deadline:
                 return
             time.sleep(1)
-        self.restore()
 
     def run(self):
         if not self.enabled or not self.cookies.exists():
@@ -302,10 +478,15 @@ class BrowserSync:
                 return
             if not self.dry_run:
                 self.store.chmod(0o700)
-            if self.pending.exists() and not self.snapshot.exists():
+            if self.reopen.exists() and not self.reopen_due():
+                self.reopen.unlink(missing_ok=True)
+            if self.auto_restart and self.reopen_due() and not self.running():
+                self.finish_restart()
+            elif self.pending.exists() and not self.snapshot.exists():
                 warn("a browser restore was pending but its snapshot is gone; taking a fresh one")
                 if not self.dry_run:
                     self.pending.unlink(missing_ok=True)
+                    self.restarts.unlink(missing_ok=True)
                 self.take_snapshot(force=True)
             elif self.pending.exists():
                 self.restore_after_quit()
@@ -492,11 +673,12 @@ class Syncer:
             lock.close()
         if not self.browser:
             return
-        # Waiting for the app to quit happens outside the session lock, and only
-        # when launchd started this run: other runs never block on it.
-        wait = QUIT_WAIT if os.getppid() == 1 else 0
+        # Waiting for the app to quit, and restarting it, happen outside the
+        # session lock and only when launchd started this run.
+        agent = os.getppid() == 1
         try:
-            BrowserSync(self.root.parent, self.dry_run, self.verbose, wait=wait).run()
+            BrowserSync(self.root.parent, self.dry_run, self.verbose, wait=QUIT_WAIT if agent else 0,
+                        auto_restart=agent).run()
         except (OSError, sqlite3.Error) as error:
             warn(f"skipping browser sync this round: {error}")
 

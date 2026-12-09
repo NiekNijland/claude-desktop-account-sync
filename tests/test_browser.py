@@ -289,6 +289,192 @@ class BrowserTest(unittest.TestCase):
         with ps("/Applications/Claude.app/Contents/Helpers/disclaimer\n/x/claude.app/Contents/MacOS/claude\n"):
             self.assertFalse(mod.app_running())
 
+    def restarter(self, ready=True):
+        calls = []
+
+        def quit_app():
+            calls.append("quit")
+            self.running = False
+
+        def open_app():
+            calls.append("open")
+            self.running = True
+            return True
+
+        browser = mod.BrowserSync(self.app, running=lambda: self.running, notify=self.notes.append, wait=0,
+                                  auto_restart=True, ready=lambda: ready, quit_app=quit_app, open_app=open_app)
+        return browser, calls
+
+    def wipe_while_running(self):
+        self.fill_and_snapshot()
+        self.clear()
+        self.running = True
+
+    def test_claude_restarts_by_itself_and_gets_the_logins_back(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.run()
+        self.assertEqual(calls, ["quit", "open"])
+        self.assertEqual(len(self.cookies()), len(SITES))
+        self.assertFalse((self.store / "pending").exists())
+
+    def test_no_restart_while_signed_out_or_a_session_is_busy(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter(ready=False)
+        browser.run()
+        self.assertEqual(calls, [])
+        self.assertTrue((self.store / "pending").exists())
+
+    def test_only_the_agent_restarts_claude(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.auto_restart = False
+        browser.run()
+        self.assertEqual(calls, [])
+
+    def test_no_second_restart_within_ten_minutes(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.run()
+        (self.store / "last-restart").touch()
+        (self.store / "pending").touch()
+        self.running = True
+        browser.run()
+        self.assertEqual(calls, ["quit", "open"])
+
+    def test_a_slow_quit_is_finished_by_a_later_round(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.quit_app = lambda: calls.append("quit")
+        with mock.patch.object(mod, "QUIT_TIMEOUT", 0):
+            browser.run()
+        self.assertEqual(calls, ["quit"])
+        self.assertTrue((self.store / "pending").exists())
+        self.assertEqual(self.cookies(), {})
+        self.running = False
+        browser.run()
+        self.assertEqual(calls, ["quit", "open"])
+        self.assertEqual(len(self.cookies()), len(SITES))
+        self.assertFalse((self.store / "reopen").exists())
+
+    def test_a_failed_open_is_tried_again(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        good_open = browser.open_app
+        browser.open_app = lambda: calls.append("open-failed") or False
+        browser.run()
+        self.assertTrue((self.store / "reopen").exists())
+        browser.open_app = good_open
+        browser.run()
+        self.assertEqual(calls, ["quit", "open-failed", "open"])
+        self.assertFalse((self.store / "reopen").exists())
+
+    def test_a_user_quit_is_not_followed_by_an_open(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter(ready=False)
+        browser.run()
+        self.running = False
+        browser.run()
+        self.assertEqual(calls, [])
+        self.assertEqual(len(self.cookies()), len(SITES))
+
+    def test_restarts_stop_after_three_attempts(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.quit_app = lambda: calls.append("quit")
+        (self.store / "pending").touch()
+        with mock.patch.object(mod, "QUIT_TIMEOUT", 0), mock.patch.object(mod, "RESTART_EVERY_SECONDS", 0):
+            for _ in range(5):
+                browser.run()
+        self.assertEqual(calls.count("quit"), 3)
+
+    def test_claude_is_opened_again_even_if_the_merge_fails(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        blocker = sqlite3.connect(self.jar, isolation_level=None)
+        self.addCleanup(blocker.close)
+        blocker.execute("BEGIN IMMEDIATE")
+        with mock.patch.object(mod, "SQLITE_TIMEOUT", 0.1):
+            browser.run()
+        self.assertEqual(calls, ["quit", "open"])
+        self.assertTrue((self.store / "pending").exists())
+
+    def test_app_state_reads_sign_in_and_open_turns_from_the_app_log(self):
+        now = time.mktime(time.strptime("2026-12-08 22:10:00", "%Y-%m-%d %H:%M:%S"))
+        log = [
+            "2026-12-08 20:00:00 [info] Mapping internal session local_old to CLI session x",
+            "2026-12-08 22:05:27 [info] [account] Login-state transition (loggedOut: false → true, uuid: a → <none>), clearing",
+            "2026-12-08 22:06:00 [info] Mapping internal session local_a to CLI session y",
+            "2026-12-08 22:07:00 [info] [Stop hook] Query completed for session local_a",
+        ]
+        self.assertEqual(mod.app_state(log, now), (False, now - mod.log_time(log[1]), False))
+        log.append("2026-12-08 22:08:00 [info] [account] Login-state transition (loggedOut: true → false, uuid: <none> → b), clearing")
+        self.assertEqual(mod.app_state(log, now)[:2], (True, 120))
+        log.append("2026-12-08 22:09:00 [info] Mapping internal session local_a to CLI session y")
+        self.assertTrue(mod.app_state(log, now)[2])
+        self.assertEqual(mod.app_state([], now), (None, None, False))
+
+    def test_ready_to_restart_needs_a_settled_sign_in_no_open_turn_and_an_idle_user(self):
+        logs = self.app / "logs"
+        logs.mkdir()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 60))
+        (logs / "main.log").write_text(f"{stamp} [info] [account] Login-state transition (loggedOut: true → false, uuid: a → b)\n",
+                                       encoding="utf-8")
+        self.assertTrue(mod.app_ready_to_restart(logs, idle=lambda: 300))
+        self.assertFalse(mod.app_ready_to_restart(logs, idle=lambda: 30))
+        with open(logs / "main.log", "a", encoding="utf-8") as f:
+            f.write(f"{stamp} [info] Mapping internal session local_z to CLI session q\n")
+        self.assertFalse(mod.app_ready_to_restart(logs, idle=lambda: 300))
+        self.assertFalse(mod.app_ready_to_restart(self.app / "nowhere", idle=lambda: 300))
+
+    def test_the_sign_in_line_is_found_in_older_rotated_logs(self):
+        logs = self.app / "logs"
+        logs.mkdir()
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600))
+        (logs / "main3.log").write_text(f"{stamp} [info] [account] Login-state transition (loggedOut: true → false, uuid: a → b)\n",
+                                        encoding="utf-8")
+        for name in ("main2.log", "main1.log", "main.log"):
+            (logs / name).write_text(f"{stamp} [info] nothing to see\n", encoding="utf-8")
+        self.assertTrue(mod.app_ready_to_restart(logs, idle=lambda: 300))
+        self.assertEqual(len(mod.app_log_lines(logs)), 4)
+
+    def test_logs_stop_at_main1_when_main_has_the_sign_in(self):
+        logs = self.app / "logs"
+        logs.mkdir()
+        (logs / "main.log").write_text("2026-12-08 22:00:00 [info] [account] Login-state transition (loggedOut: true → false, uuid: a → b)\n",
+                                       encoding="utf-8")
+        for name in ("main1.log", "main2.log"):
+            (logs / name).write_text(f"2026-12-08 21:00:00 [info] {name}\n", encoding="utf-8")
+        self.assertEqual(len(mod.app_log_lines(logs)), 2)
+
+    def test_a_third_timed_out_quit_notifies(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter()
+        browser.quit_app = lambda: calls.append("quit")
+        (self.store / "restarts").write_text("2")
+        with mock.patch.object(mod, "QUIT_TIMEOUT", 0):
+            browser.run()
+        self.assertEqual(len(self.notes), 2)
+
+    def test_a_turn_open_for_hours_counts_as_finished(self):
+        now = time.mktime(time.strptime("2026-12-08 23:00:00", "%Y-%m-%d %H:%M:%S"))
+        log = ["2026-12-08 20:00:00 [info] Mapping internal session local_x to CLI session y"]
+        self.assertFalse(mod.app_state(log, now)[2])
+
+    def test_main_pid_and_quit_cope_with_real_ps_output(self):
+        ps = ("  4044 /Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)\n"
+              "59765 /Applications/Claude.app/Contents/MacOS/Claude\n")
+        with mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(stdout=ps)):
+            self.assertEqual(mod.app_main_pid(), 59765)
+            with mock.patch.object(mod.os, "kill", side_effect=ProcessLookupError):
+                mod.quit_app()
+
+    def test_open_app_reports_failure(self):
+        with mock.patch.object(mod.subprocess, "run", side_effect=mod.subprocess.TimeoutExpired("open", 30)):
+            self.assertFalse(mod.open_app())
+        with mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(returncode=1, stderr="no")):
+            self.assertFalse(mod.open_app())
+
     def test_own_hosts(self):
         self.assertTrue(mod.own_host(".claude.ai"))
         self.assertTrue(mod.own_host("api.anthropic.com"))

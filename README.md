@@ -25,14 +25,20 @@ Symlinking the folders together does not work: the app fails with `ENOTDIR` and 
 
 ## Browser logins
 
-The app's built-in browser keeps one cookie jar for all accounts, but switching accounts signs you out first, and signing out clears that jar. Afterwards the app offers to import cookies from Chrome again, which only helps if Chrome is up to date.
+The app's built-in browser keeps one cookie jar for all accounts, and the app clears it on purpose whenever the signed-in account changes: after signing out and in, and also through the app's own account switcher. Afterwards the app offers to import cookies from Chrome again, which only helps if Chrome is up to date.
 
 With browser sync on, the tool keeps a snapshot of the jar and merges it back:
 
 - When the jar has changed, the agent copies `Partitions/launch-preview-cowork-shared/Cookies` to `claude-account-sync-browser/Cookies` (folder `700`, file `600`, next to the session folder). It uses SQLite's backup API, so the copy is consistent while the app runs.
 - It counts a wipe when fewer than 30% of the sites in the snapshot (at least 3) still have any of their cookies. A cookie only counts as still there when its creation time matches, so cookies that sites set again after the sign-out don't hide a wipe. Logging out of one site is not a wipe.
 - On a wipe it shows a notification, logs it, and stops updating the snapshot.
-- The app only reads the jar at startup, so the merge waits until Claude and its helper processes have quit. Quit (⌘Q) and reopen Claude: the agent watches for the quit for 45 seconds of every minute and usually restores within a second. If you reopen in the gap and still see no logins, quit once more. Cookies you set after the switch win over older ones from the snapshot.
+- The app only reads the jar at startup, so the snapshot goes back in while the app is closed. You don't have to do anything. The agent restarts Claude by itself (quit, merge, open again, a few seconds) once all of these hold:
+  - you have been signed in again for at least 15 seconds;
+  - no Code session has a turn running;
+  - you have not touched the keyboard or mouse for 2 minutes.
+- It reads the first two from the app's own log (`~/Library/Logs/Claude/main.log` and as many rotated `mainN.log` files as needed). A turn that has looked open for more than 2 hours counts as finished. Work that keeps going after a turn ends (background shells or subagents), Cowork sessions and a chat answer streaming on claude.ai are not seen and stop with the restart.
+- It restarts at most once every 10 minutes and at most 3 times per wipe, then falls back to a notification asking you to quit and reopen Claude. Only the launch agent restarts Claude, never a command you run. If Claude was quit by the agent but could not be opened again, a later round opens it.
+- The quit is a normal quit signal (SIGTERM, the same cleanup as ⌘Q), so macOS asks for no Automation permission. If you quit Claude yourself while a restore is waiting, the agent merges as soon as it sees that (it watches 45 seconds of every minute) and leaves Claude closed, unless the agent itself tried to quit Claude in the 10 minutes before. Cookies you set after the switch win over older ones from the snapshot.
 - Only persistent, unexpired cookies are restored, and never those for `claude.ai`, `claude.com` or `anthropic.com`. The jar as it was before the merge is kept as `Cookies.before-restore`. If the jar is locked, the merge is tried again next round; an unreadable snapshot or a changed cookie format drops the snapshot instead.
 - Cookies stay encrypted with the app's own Keychain key (`Claude Safe Storage`, the same for every account). The tool never decrypts them.
 - If the agent has not run for a week (stopped, uninstalled), the next round takes a fresh snapshot instead of comparing against the old one, so old logouts are not undone.
@@ -91,7 +97,7 @@ Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB).
 - A scheduled task created on both accounts at the same moment loses one of them (newest file wins).
 - Deleting your last scheduled task on one account is undone by the next sync, because an empty list never overwrites a populated one.
 - A deleted session id stays deleted: if a session with that id turns up again, it is moved to the trash.
-- Browser sync depends on the app's cookie format and on where it keeps the jar. If the format version changes, the tool skips the merge and starts a fresh snapshot.
+- Browser sync depends on the app's cookie format, on where it keeps the jar, and on the wording of two lines in the app's log. If the format version changes, the tool skips the merge and starts a fresh snapshot.
 - The launch agent starts the script through its `env python3` shebang with `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, so any Python 3.9+ on those paths works (Homebrew first, then the system one).
 
 ## Tests
