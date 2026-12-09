@@ -36,10 +36,10 @@ With browser sync on, the tool keeps a snapshot of the jar and merges it back:
   - you have been signed in again for at least 15 seconds;
   - no Code session has a turn running;
   - you have not touched the keyboard or mouse for 2 minutes.
-- It reads the first two from the app's own log (`~/Library/Logs/Claude/main.log` and as many rotated `mainN.log` files as needed). A turn that has looked open for more than 2 hours counts as finished. Work that keeps going after a turn ends (background shells or subagents), Cowork sessions and a chat answer streaming on claude.ai are not seen and stop with the restart.
-- It restarts at most once every 10 minutes and at most 3 times per wipe, then falls back to a notification asking you to quit and reopen Claude. Only the launch agent restarts Claude, never a command you run. If Claude was quit by the agent but could not be opened again, a later round opens it.
+- It reads the first two from the app's own log (`~/Library/Logs/Claude/main.log` and as many rotated `mainN.log` files as needed), and also waits while any Code session file changed in the last 3 minutes. If the log shows no Code turns at all (an app update may have reworded it), it does not restart. A turn that has looked open for more than 2 hours counts as finished. Work that keeps going after a turn ends (background shells or subagents), Cowork sessions and a chat answer streaming on claude.ai are not seen and stop with the restart.
+- It restarts at most once every 10 minutes and at most 3 times per wipe, then falls back to a notification asking you to quit and reopen Claude. Only the launch agent (`--agent`, set by the Homebrew service and by `install`) restarts Claude, never a command you run. While a restore waits, the log says why each time the reason changes, and `check` shows it. If Claude was quit by the agent but could not be opened again, a later round opens it.
 - The quit is a normal quit signal (SIGTERM, the same cleanup as ⌘Q), so macOS asks for no Automation permission. If you quit Claude yourself while a restore is waiting, the agent merges as soon as it sees that (it watches 45 seconds of every minute) and leaves Claude closed, unless the agent itself tried to quit Claude in the 10 minutes before. Cookies you set after the switch win over older ones from the snapshot.
-- Only persistent, unexpired cookies are restored, and never those for `claude.ai`, `claude.com` or `anthropic.com`. The jar as it was before the merge is kept as `Cookies.before-restore`. If the jar is locked, the merge is tried again next round; an unreadable snapshot or a changed cookie format drops the snapshot instead.
+- Only persistent, unexpired cookies are restored, and never those for `claude.ai`, `claude.com` or `anthropic.com`. The jar as it was before the merge is kept as `Cookies.before-restore`. If anything goes wrong that is not the snapshot's own fault (a locked jar, a full disk), the merge is tried again next round. Only an unreadable snapshot or a changed cookie format ends the restore, and even then the snapshot is kept as `Cookies.bad`.
 - Cookies stay encrypted with the app's own Keychain key (`Claude Safe Storage`, the same for every account). The tool never decrypts them.
 - If the agent has not run for a week (stopped, uninstalled), the next round takes a fresh snapshot instead of comparing against the old one, so old logouts are not undone.
 
@@ -48,7 +48,9 @@ claude-account-sync browser-on    # take the first snapshot; the agent keeps it 
 claude-account-sync browser-off   # stop, and delete the snapshots
 ```
 
-If you clear the browser's data on purpose, a quit brings it back. Run `browser-off` first (and `browser-on` again afterwards). Logins that live in a site's localStorage instead of cookies are not covered. `uninstall` leaves the snapshots; `browser-off` deletes them.
+If you clear the browser's data on purpose, a quit brings it back. Run `browser-off` first (and `browser-on` again afterwards). Logins that live in a site's localStorage instead of cookies are not covered. `uninstall` and `brew uninstall` leave the snapshots, so run `browser-off` first.
+
+The app clears the jar on an account change on purpose, so one account doesn't see another's logins. Browser sync undoes that for every account on this Mac, also across organisations: your work account's browser pane gets your personal logins, and the other way round. Only turn it on if that is what you want.
 
 ## Install
 
@@ -57,10 +59,11 @@ If you clear the browser's data on purpose, a quit brings it back. Run `browser-
 ```bash
 brew install NiekNijland/tap/claude-account-sync
 claude-account-sync check            # shows your accounts and what would change
+claude-account-sync --union        # only if check says the scheduled tasks differ
 brew services start claude-account-sync
 ```
 
-`brew services` runs the sync every minute, including scheduled tasks. Update with `brew upgrade`, remove with `brew services stop claude-account-sync && brew uninstall claude-account-sync`.
+`brew services` runs the sync every minute, including scheduled tasks (newest list wins, so merge differing lists once with `--union` first). Update with `brew upgrade`, remove with `brew services stop claude-account-sync && brew uninstall claude-account-sync`.
 
 **Without Homebrew:**
 
@@ -74,11 +77,11 @@ cd claude-desktop-account-sync
 
 Sign in with both accounts in the Claude desktop app, and open the Code tab once with each, before you install.
 
-Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB). `./claude-account-sync uninstall` removes the agent and the installed script; the log, the trash folder and the lock file (`.claude-account-sync.lock`, next to the session folder) stay.
+Log: `~/Library/Logs/claude-account-sync.log`, one timestamped summary line per round that changed something (`-v` lists every file). Past 1 MB it moves to `claude-account-sync.log.1`. After updating from a version before 0.4.0 without Homebrew, run `install` again so the agent gets `--agent`. `./claude-account-sync uninstall` removes the agent and the installed script; the log, the trash folder and the lock file (`.claude-account-sync.lock`, next to the session folder) stay.
 
 ## Usage
 
-`claude-account-sync [sync|check|install|uninstall|browser-on|browser-off] [options]`; `sync` is the default. `check` only describes your accounts and what a sync would change. Browser sync runs as part of `sync` once `browser-on` has created its folder, so the Homebrew service needs no extra flag.
+`claude-account-sync [sync|check|install|uninstall|browser-on|browser-off] [options]`; `sync` is the default. `check` only describes your accounts and what a sync would change. Browser sync runs as part of `sync` once `browser-on` has created its folder.
 
 | Flag | Effect |
 | --- | --- |
@@ -86,6 +89,7 @@ Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB).
 | `-v`, `--verbose` | Also say when there is nothing to sync |
 | `--schedules` | Also sync `scheduled-tasks.json` |
 | `--union` | One-off merge of scheduled tasks by id (implies `--schedules`, `sync` only) |
+| `--agent` | Set by the launch agent: wait for Claude to quit and restart it for browser sync |
 | `--yes` | `install`: accept the defaults without asking |
 | `--version` | Print the version |
 | `--root PATH` | Session folder, or set `CLAUDE_SESSIONS_ROOT` |
@@ -98,7 +102,7 @@ Log: `~/Library/Logs/claude-account-sync.log` (emptied when it grows past 1 MB).
 - Deleting your last scheduled task on one account is undone by the next sync, because an empty list never overwrites a populated one.
 - A deleted session id stays deleted: if a session with that id turns up again, it is moved to the trash.
 - Browser sync depends on the app's cookie format, on where it keeps the jar, and on the wording of two lines in the app's log. If the format version changes, the tool skips the merge and starts a fresh snapshot.
-- The launch agent starts the script through its `env python3` shebang with `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, so any Python 3.9+ on those paths works (Homebrew first, then the system one).
+- Without Homebrew, the launch agent starts the script through its `env python3` shebang with `PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`, so any Python 3.9+ on those paths works. The Homebrew formula pins its own Python instead.
 
 ## Tests
 

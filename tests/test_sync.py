@@ -250,7 +250,7 @@ class GuidedInstallTest(unittest.TestCase):
 
 
 class LogTest(unittest.TestCase):
-    def test_log_is_truncated_when_too_big_and_left_alone_otherwise(self):
+    def test_a_big_log_moves_to_log_1_and_a_small_one_stays(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "sync.log"
             with mock.patch.object(mod, "LOG_FILE", log), mock.patch.object(mod, "MAX_LOG_BYTES", 10):
@@ -260,7 +260,14 @@ class LogTest(unittest.TestCase):
                 self.assertEqual(log.read_text(), "short")
                 log.write_text("x" * 11)
                 mod.rotate_log()
-                self.assertEqual(log.read_text(), "")
+                self.assertFalse(log.exists())
+                self.assertEqual((Path(tmp) / "sync.log.1").read_text(), "x" * 11)
+
+    def test_lines_get_a_timestamp_when_not_on_a_terminal(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mod.say("hello")
+        self.assertRegex(out.getvalue(), r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d hello\n$")
 
 
 class InstallTest(unittest.TestCase):
@@ -282,8 +289,10 @@ class InstallTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             mod.install(Path("/x"), schedules=True, dry_run=False)
         plist = plistlib.loads(mod.AGENT_PLIST.read_bytes())
-        self.assertEqual(plist["ProgramArguments"], [str(mod.INSTALLED_BIN), "--root", "/x", "--schedules"])
-        self.assertIn("--schedules", plist["ProgramArguments"])
+        self.assertEqual(plist["ProgramArguments"], [str(mod.INSTALLED_BIN), "--agent", "--root", "/x", "--schedules"])
+        self.assertEqual(plist["ProcessType"], "Background")
+        domain = f"gui/{os.getuid()}"
+        mod.launchctl.assert_any_call("bootstrap", domain, str(mod.AGENT_PLIST))
         self.assertTrue(mod.INSTALLED_BIN.exists())
 
     def test_install_from_the_installed_copy_does_not_copy_onto_itself(self):
@@ -291,6 +300,7 @@ class InstallTest(unittest.TestCase):
         mod.INSTALLED_BIN.write_text("x")
         with mock.patch.object(mod, "__file__", str(mod.INSTALLED_BIN)), contextlib.redirect_stdout(io.StringIO()):
             mod.install(Path("/x"), schedules=False, dry_run=False)
+        self.assertEqual(mod.INSTALLED_BIN.read_text(), "x")
 
     def test_failed_bootstrap_exits(self):
         mod.launchctl.return_value = mock.Mock(returncode=5, stderr="boom")

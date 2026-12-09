@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 LABEL = "io.github.claude-account-sync"
 INSTALLED_BIN = Path.home() / ".local/bin/claude-account-sync"
 AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -65,15 +65,22 @@ MAX_RESTARTS = 3
 QUIT_TIMEOUT = 120
 USER_IDLE_SECONDS = 120
 REOPEN_WITHIN_SECONDS = 600
+SESSION_ACTIVE_SECONDS = 180
 CHROME_EPOCH_OFFSET = 11644473600
 
 
+def emit(msg, stream):
+    if not stream.isatty():
+        msg = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(msg, file=stream, flush=True)
+
+
 def say(msg):
-    print(msg, flush=True)
+    emit(msg, sys.stdout)
 
 
 def warn(msg):
-    print(msg, file=sys.stderr, flush=True)
+    emit(msg, sys.stderr)
 
 
 def org_dirs(root):
@@ -101,7 +108,7 @@ def read_json(path):
 
 def tasks_of(doc):
     tasks = doc.get("scheduledTasks")
-    return [t for t in tasks if isinstance(t, dict) and "id" in t] if isinstance(tasks, list) else []
+    return [t for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), (str, int))] if isinstance(tasks, list) else []
 
 
 def last_run(task):
@@ -135,12 +142,12 @@ def sqlite_uri(path, mode):
 
 def app_running():
     """True while the desktop app or one of its helpers (the cookie store lives in one) runs."""
-    out = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True).stdout
+    out = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True).stdout
     return any(any(part in line for part in APP_PROCESSES) for line in out.splitlines())
 
 
 def app_main_pid():
-    out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
+    out = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], capture_output=True, text=True).stdout
     for line in out.splitlines():
         pid, _, comm = line.strip().partition(" ")
         if comm.strip().endswith(APP_PROCESSES[0]) and pid.isdigit():
@@ -161,7 +168,7 @@ def quit_app():
 def open_app():
     """Open the app; True when `open` says it did."""
     try:
-        result = subprocess.run(["open", "-b", APP_BUNDLE_ID], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["/usr/bin/open", "-b", APP_BUNDLE_ID], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         warn(f"could not open Claude: {error}")
         return False
@@ -174,7 +181,7 @@ def open_app():
 def user_idle_seconds():
     """Seconds since the last keyboard or mouse input, or 0 when unknown."""
     try:
-        out = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
+        out = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True,
                              timeout=10).stdout
     except (OSError, subprocess.SubprocessError):
         return 0
@@ -189,12 +196,18 @@ def log_time(line):
         return None
 
 
+TURN_OPEN = re.compile(r"Mapping internal session (local_[\w-]+) to CLI session")
+TURN_CLOSED = re.compile(r"Query completed for session (local_[\w-]+)|Session (local_[\w-]+) query iterator completed")
+
+
 def app_state(lines, now):
-    """From the app's own log: (signed in?, seconds since the last sign-in change, a Code turn is open?).
+    """From the app's own log: (signed in?, seconds since the last sign-in change, a Code turn is open?,
+    turn lines seen at all?).
 
     A turn opens with "Mapping internal session X to CLI session" and closes with
-    "Query completed for session X". A turn left open for hours counts as
-    closed: an interrupted turn may never log its end.
+    "Query completed for session X" (or, when stopped, "Session X query iterator
+    completed"). A turn left open for hours counts as closed: an interrupted turn
+    may never log its end.
     """
     signed_in, changed_at, opened, closed = None, None, {}, {}
     for index, line in enumerate(lines):
@@ -202,14 +215,14 @@ def app_state(lines, now):
             match = re.search(r"loggedOut: \w+ → (\w+)", line)
             if match:
                 signed_in, changed_at = match.group(1) == "false", log_time(line)
-        elif (match := re.search(r"Mapping internal session (local_[\w-]+) to CLI session", line)):
+        elif (match := TURN_OPEN.search(line)):
             opened[match.group(1)] = (index, log_time(line))
-        elif (match := re.search(r"Query completed for session (local_[\w-]+)", line)):
-            closed[match.group(1)] = index
+        elif (match := TURN_CLOSED.search(line)):
+            closed[match.group(1) or match.group(2)] = index
     busy = any(index > closed.get(session, -1) and at is not None and now - at < BUSY_TURN_SECONDS
                for session, (index, at) in opened.items())
     since = None if changed_at is None else now - changed_at
-    return signed_in, since, busy
+    return signed_in, since, busy, bool(opened)
 
 
 def app_log_lines(log_dir):
@@ -228,18 +241,41 @@ def app_log_lines(log_dir):
     return [line for chunk in reversed(chunks) for line in chunk]
 
 
-def app_ready_to_restart(log_dir=APP_LOG_DIR, idle=user_idle_seconds):
-    """Signed in for a while, no Code turn open, and the user away from keyboard and mouse."""
-    signed_in, since, busy = app_state(app_log_lines(log_dir), time.time())
-    if not signed_in or since is None or since < LOGIN_SETTLE_SECONDS or busy:
-        return False
-    return idle() >= USER_IDLE_SECONDS
+def session_recently_written(sessions_root):
+    """A session file changed in the last few minutes: the app is working on it."""
+    cutoff = time.time() - SESSION_ACTIVE_SECONDS
+    try:
+        return any(path.stat().st_mtime > cutoff for path in sessions_root.glob("*/*/local_*.json"))
+    except OSError:
+        return True
+
+
+def restart_blocker(log_dir=APP_LOG_DIR, sessions_root=DEFAULT_ROOT, idle=user_idle_seconds):
+    """Why Claude may not be restarted now, or None when it may.
+
+    It fails closed: a log without any turn lines (reworded by an app update?)
+    blocks the restart instead of letting it interrupt a turn.
+    """
+    signed_in, since, busy, seen_turns = app_state(app_log_lines(log_dir), time.time())
+    if not signed_in:
+        return "you are signed out"
+    if since is None or since < LOGIN_SETTLE_SECONDS:
+        return "you just signed in"
+    if not seen_turns:
+        return "the app log shows no Code turns, so it cannot tell whether one is running"
+    if busy:
+        return "a Code turn is running"
+    if session_recently_written(sessions_root):
+        return "a Code session changed in the last few minutes"
+    if idle() < USER_IDLE_SECONDS:
+        return "you are using the Mac"
+    return None
 
 
 def notify(message):
     script = f"display notification {json.dumps(message)} with title \"claude-account-sync\""
     try:
-        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=10)
+        result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired) as error:
         warn(f"could not show a notification: {error}")
         return
@@ -261,7 +297,7 @@ class BrowserSync:
     """
 
     def __init__(self, app_dir, dry_run=False, verbose=False, running=app_running, notify=notify, wait=0,
-                 auto_restart=False, ready=app_ready_to_restart, quit_app=quit_app, open_app=open_app):
+                 auto_restart=False, blocker=None, quit_app=quit_app, open_app=open_app, sessions_root=None):
         self.cookies = app_dir / BROWSER_JAR / "Cookies"
         self.store = app_dir / BROWSER_STORE
         self.snapshot = self.store / "Cookies"
@@ -271,6 +307,9 @@ class BrowserSync:
         self.last_restart = self.store / "last-restart"
         self.restarts = self.store / "restarts"
         self.reopen = self.store / "reopen"
+        self.waiting = self.store / "waiting"
+        self.waiting_logged = self.store / "waiting-logged"
+        self.bad_snapshot = self.store / "Cookies.bad"
         self.lock_path = app_dir / f".{BROWSER_STORE}.lock"
         self.dry_run = dry_run
         self.verbose = verbose
@@ -278,7 +317,8 @@ class BrowserSync:
         self.notify = notify
         self.wait = wait
         self.auto_restart = auto_restart
-        self.ready = ready
+        sessions_root = sessions_root or app_dir / DEFAULT_ROOT.name
+        self.blocker = blocker or (lambda: restart_blocker(sessions_root=sessions_root))
         self.quit_app = quit_app
         self.open_app = open_app
 
@@ -378,24 +418,41 @@ class BrowserSync:
                     "AND m.last_update_utc >= s.last_update_utc)", (chrome_now(),))
             return cursor.rowcount
 
+    def snapshot_ok(self):
+        try:
+            with contextlib.closing(sqlite3.connect(sqlite_uri(self.snapshot, "ro"), uri=True,
+                                                    timeout=SQLITE_TIMEOUT)) as db:
+                return db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        except sqlite3.Error:
+            return False
+
+    def drop_snapshot(self, reason):
+        """Set a bad snapshot aside (not deleted) and stop waiting to restore it."""
+        warn(f"not restoring the browser cookies: {reason}; the snapshot is kept as {self.bad_snapshot.name} "
+             "and a fresh one is taken")
+        os.replace(self.snapshot, self.bad_snapshot)
+        self.clear_pending()
+
+    def clear_pending(self):
+        for marker in (self.pending, self.restarts, self.waiting, self.waiting_logged):
+            marker.unlink(missing_ok=True)
+
     def restore(self):
-        """Merge the snapshot into the jar; clears `pending` unless the merge should be retried."""
+        """Merge the snapshot into the jar. Any trouble that is not the snapshot's own keeps it for a retry."""
         try:
             self.copy_db(self.cookies, self.before_restore)
             count = self.merge()
-        except sqlite3.OperationalError as error:
-            if "locked" in str(error) or "busy" in str(error):
-                warn(f"could not restore the browser cookies yet: {error}; trying again next round")
+        except FormatChanged as error:
+            self.drop_snapshot(str(error))
+            return
+        except sqlite3.Error as error:
+            if not self.snapshot_ok():
+                self.drop_snapshot(f"the snapshot cannot be read ({error})")
                 return
-            warn(f"not restoring the browser cookies: {error}; taking a fresh snapshot instead")
-            self.snapshot.unlink(missing_ok=True)
-        except (FormatChanged, sqlite3.Error) as error:
-            warn(f"not restoring the browser cookies: {error}; taking a fresh snapshot instead")
-            self.snapshot.unlink(missing_ok=True)
-        else:
-            say(f"restored {count} browser cookies")
-        self.pending.unlink(missing_ok=True)
-        self.restarts.unlink(missing_ok=True)
+            warn(f"could not restore the browser cookies yet: {error}; trying again next round")
+            return
+        say(f"restored {count} browser cookies")
+        self.clear_pending()
 
     def restart_count(self):
         try:
@@ -403,12 +460,36 @@ class BrowserSync:
         except (OSError, ValueError):
             return 0
 
-    def may_restart(self):
-        if not self.auto_restart or self.restart_count() >= MAX_RESTARTS:
-            return False
+    def why_not_restart(self):
+        if not self.auto_restart:
+            return "only the launch agent restarts Claude"
+        if self.restart_count() >= MAX_RESTARTS:
+            return f"it already tried {MAX_RESTARTS} restarts; quit and reopen Claude yourself"
         if self.last_restart.exists() and time.time() - self.last_restart.stat().st_mtime < RESTART_EVERY_SECONDS:
-            return False
-        return self.ready()
+            return "it restarted Claude less than 10 minutes ago"
+        return self.blocker()
+
+    def note_waiting(self, reason):
+        """Remember why the restore waits (for check); log a change at most every 10 minutes."""
+        try:
+            previous = self.waiting.read_text()
+        except OSError:
+            previous = None
+        if reason == previous:
+            return
+        self.waiting.write_text(reason)
+        logged = self.waiting_logged.exists() and time.time() - self.waiting_logged.stat().st_mtime < RESTART_EVERY_SECONDS
+        if previous is None or not logged:
+            say(f"browser restore waits: {reason}")
+            self.waiting_logged.touch()
+
+    def may_restart(self):
+        reason = self.why_not_restart()
+        if reason is None:
+            return True
+        if self.auto_restart and not self.dry_run:
+            self.note_waiting(reason)
+        return False
 
     def restart(self):
         """Quit the app, merge the snapshot, open the app again."""
@@ -437,9 +518,7 @@ class BrowserSync:
         finally:
             if self.open_app():
                 self.reopen.unlink(missing_ok=True)
-        if not self.pending.exists():
-            self.restarts.unlink(missing_ok=True)
-        elif self.restart_count() >= MAX_RESTARTS:
+        if self.pending.exists() and self.restart_count() >= MAX_RESTARTS:
             self.notify("Claude could not bring back the browser logins by itself. Quit and reopen Claude to try again.")
 
     def reopen_due(self):
@@ -478,15 +557,14 @@ class BrowserSync:
                 return
             if not self.dry_run:
                 self.store.chmod(0o700)
-            if self.reopen.exists() and not self.reopen_due():
+            if self.reopen.exists() and not self.reopen_due() and not self.dry_run:
                 self.reopen.unlink(missing_ok=True)
             if self.auto_restart and self.reopen_due() and not self.running():
                 self.finish_restart()
             elif self.pending.exists() and not self.snapshot.exists():
                 warn("a browser restore was pending but its snapshot is gone; taking a fresh one")
                 if not self.dry_run:
-                    self.pending.unlink(missing_ok=True)
-                    self.restarts.unlink(missing_ok=True)
+                    self.clear_pending()
                 self.take_snapshot(force=True)
             elif self.pending.exists():
                 self.restore_after_quit()
@@ -512,7 +590,7 @@ class BrowserSync:
             if not mine:
                 sys.exit("The sync agent is busy with the browser cookies; try again in a minute.")
             if self.pending.exists():
-                say("Browser sync is on; a restore is waiting for Claude to quit, so the snapshot stays as it is.")
+                say("Browser sync is on; a restore is still waiting, so the snapshot stays as it is.")
                 return
             self.take_snapshot(force=True)
             self.checked.touch()
@@ -522,10 +600,13 @@ class BrowserSync:
         if self.dry_run:
             self.act(f"remove {self.store}")
             return
-        try:
-            shutil.rmtree(self.store)
-        except FileNotFoundError:
-            pass
+        with self.locked() as mine:
+            if not mine:
+                sys.exit("The sync agent is busy with the browser cookies; try again in a minute.")
+            try:
+                shutil.rmtree(self.store)
+            except FileNotFoundError:
+                pass
         self.lock_path.unlink(missing_ok=True)
         say("Browser sync is off and its snapshots are deleted.")
 
@@ -534,12 +615,17 @@ class BrowserSync:
             return "Browser sync is off (turn it on with 'claude-account-sync browser-on')."
         if not self.snapshot.exists():
             return "Browser sync is on; no snapshot yet."
-        state = "a restore is waiting for Claude to quit" if self.pending.exists() else "no restore pending"
+        state = "no restore pending"
+        if self.pending.exists():
+            try:
+                state = f"a restore is waiting ({self.waiting.read_text()})"
+            except OSError:
+                state = "a restore is waiting"
         return f"Browser sync is on; the snapshot holds {len(self.entries(self.snapshot))} cookies, {state}."
 
 
 class Syncer:
-    def __init__(self, root, dry_run=False, verbose=False, schedules=False, union=False, browser=True):
+    def __init__(self, root, dry_run=False, verbose=False, schedules=False, union=False, browser=True, agent=False):
         self.root = root
         self.trash = root.parent / "claude-code-sessions-sync-trash"
         self.dry_run = dry_run
@@ -547,9 +633,14 @@ class Syncer:
         self.schedules = schedules or union
         self.union = union
         self.browser = browser
+        self.agent = agent
+        self.changes = 0
 
     def act(self, msg):
-        say(("[dry-run] " if self.dry_run else "") + msg)
+        """One file changed: counted always, printed only when asked (the agent logs a summary)."""
+        self.changes += 1
+        if self.verbose or self.dry_run:
+            say(("[dry-run] " if self.dry_run else "") + msg)
 
     def is_recent(self, path):
         return time.time() - path.stat().st_mtime < RECENT_SECONDS
@@ -602,14 +693,22 @@ class Syncer:
                     self.trash_file(d / f"local_{sid}.json")
 
         deleted_names = {f"local_{sid}.json" for sid in markers}
-        for name in {p.name for d in dirs for p in d.glob("local_*.json")} - deleted_names:
-            newest = max((d / name for d in dirs if (d / name).exists()), key=lambda p: p.stat().st_mtime)
-            if self.is_recent(newest) or read_json(newest) is None:
+        listings = [{e.name: e.stat() for e in os.scandir(d) if e.name.startswith("local_") and e.name.endswith(".json")}
+                    for d in dirs]
+        for name in set().union(*listings) - deleted_names:
+            stats = [(d / name, listing[name]) for d, listing in zip(dirs, listings) if name in listing]
+            if len(stats) == len(dirs) and len({(st.st_size, st.st_mtime) for _, st in stats}) == 1:
+                continue  # the same everywhere; the tool keeps mtimes when it copies
+            newest, newest_stat = max(stats, key=lambda item: item[1].st_mtime)
+            if time.time() - newest_stat.st_mtime < RECENT_SECONDS or read_json(newest) is None:
                 continue
-            data, mtime = newest.read_bytes(), newest.stat().st_mtime
+            data, mtime = newest.read_bytes(), newest_stat.st_mtime
             for d in dirs:
-                if not (d / name).exists() or (d / name).read_bytes() != data:
-                    self.overwrite(d / name, data, mtime)
+                target = d / name
+                if not target.exists() or target.read_bytes() != data:
+                    self.overwrite(target, data, mtime)
+                elif target.stat().st_mtime != mtime and not self.dry_run:
+                    os.utime(target, (mtime, mtime))
 
     def merged_tasks(self, docs_newest_first):
         merged = {}
@@ -671,22 +770,24 @@ class Syncer:
         self.prune_trash()
         if lock is not None:
             lock.close()
+        if self.changes and not self.dry_run and not self.verbose:
+            say(f"synced {self.changes} file{'s' if self.changes != 1 else ''}")
         if not self.browser:
             return
         # Waiting for the app to quit, and restarting it, happen outside the
-        # session lock and only when launchd started this run.
-        agent = os.getppid() == 1
+        # session lock and only in the launch agent (--agent).
         try:
-            BrowserSync(self.root.parent, self.dry_run, self.verbose, wait=QUIT_WAIT if agent else 0,
-                        auto_restart=agent).run()
+            BrowserSync(self.root.parent, self.dry_run, self.verbose, wait=QUIT_WAIT if self.agent else 0,
+                        auto_restart=self.agent, sessions_root=self.root).run()
         except (OSError, sqlite3.Error) as error:
             warn(f"skipping browser sync this round: {error}")
 
 
 def rotate_log():
+    """Keep the log under MAX_LOG_BYTES; the previous one stays as .log.1."""
     try:
         if LOG_FILE.stat().st_size > MAX_LOG_BYTES:
-            LOG_FILE.write_text("")
+            os.replace(LOG_FILE, LOG_FILE.with_name(LOG_FILE.name + ".1"))
     except FileNotFoundError:
         pass
 
@@ -696,13 +797,14 @@ def launchctl(*args):
 
 
 def install(root, schedules, dry_run):
-    args = [str(INSTALLED_BIN), "--root", str(root)] + (["--schedules"] if schedules else [])
+    args = [str(INSTALLED_BIN), "--agent", "--root", str(root)] + (["--schedules"] if schedules else [])
     plist = {
         "Label": LABEL,
         "ProgramArguments": args,
         "EnvironmentVariables": {"PATH": AGENT_PATH},
         "StartInterval": 60,
         "RunAtLoad": True,
+        "ProcessType": "Background",
         "StandardOutPath": str(LOG_FILE),
         "StandardErrorPath": str(LOG_FILE),
     }
@@ -774,12 +876,13 @@ def check(root):
             differ = differ or len({frozenset(v) for v in ids.values()}) > 1
             for account, names in ids.items():
                 say(f"  {account[:8]}: {len(names)} scheduled tasks")
-    pending = io.StringIO()
-    with contextlib.redirect_stdout(pending):
-        Syncer(root, dry_run=True, schedules=True, browser=False).run()
-    say(f"A sync would change {len(pending.getvalue().splitlines())} files right now.")
+    preview = Syncer(root, dry_run=True, schedules=True, browser=False)
+    with contextlib.redirect_stdout(io.StringIO()):
+        preview.run()
+    say(f"A sync would change {preview.changes} files right now.")
     if differ:
-        say("The accounts have different scheduled tasks.")
+        say("The accounts have different scheduled tasks. Merge them once with 'claude-account-sync --union' "
+            "before the agent starts; otherwise the newest list replaces the others.")
     try:
         say(BrowserSync(root.parent).describe())
     except (OSError, sqlite3.Error) as error:
@@ -813,10 +916,12 @@ def main():
     parser.add_argument("--schedules", action="store_true", help="also sync scheduled-tasks.json (newest file wins)")
     parser.add_argument("--union", action="store_true", help="merge scheduled tasks by id once; implies --schedules, not for install")
     parser.add_argument("--yes", action="store_true", help="install: accept the defaults without asking")
+    parser.add_argument("--agent", action="store_true", help="set by the launch agent: wait for and restart Claude")
     parser.add_argument("--version", action="version", version=VERSION)
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("CLAUDE_SESSIONS_ROOT", DEFAULT_ROOT)))
     args = parser.parse_args()
 
+    os.umask(0o077)
     if args.command != "sync" and args.union:
         parser.error("--union is a one-off merge; run it with 'sync', then install with --schedules")
     if args.command == "check":
@@ -836,7 +941,10 @@ def main():
     else:
         if not args.dry_run:
             rotate_log()
-        Syncer(args.root, args.dry_run, args.verbose, args.schedules, args.union).run()
+        # Parent PID 1 is launchd: an agent installed before --agent existed (Homebrew does not rewrite
+        # the service plist on upgrade).
+        agent = args.agent or os.getppid() == 1
+        Syncer(args.root, args.dry_run, args.verbose, args.schedules, args.union, agent=agent).run()
 
 
 if __name__ == "__main__":

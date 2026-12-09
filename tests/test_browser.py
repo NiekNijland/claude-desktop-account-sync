@@ -302,7 +302,8 @@ class BrowserTest(unittest.TestCase):
             return True
 
         browser = mod.BrowserSync(self.app, running=lambda: self.running, notify=self.notes.append, wait=0,
-                                  auto_restart=True, ready=lambda: ready, quit_app=quit_app, open_app=open_app)
+                                  auto_restart=True, blocker=lambda: None if ready else "a Code turn is running",
+                                  quit_app=quit_app, open_app=open_app)
         return browser, calls
 
     def wipe_while_running(self):
@@ -407,36 +408,101 @@ class BrowserTest(unittest.TestCase):
             "2026-12-08 22:06:00 [info] Mapping internal session local_a to CLI session y",
             "2026-12-08 22:07:00 [info] [Stop hook] Query completed for session local_a",
         ]
-        self.assertEqual(mod.app_state(log, now), (False, now - mod.log_time(log[1]), False))
+        self.assertEqual(mod.app_state(log, now), (False, now - mod.log_time(log[1]), False, True))
         log.append("2026-12-08 22:08:00 [info] [account] Login-state transition (loggedOut: true → false, uuid: <none> → b), clearing")
         self.assertEqual(mod.app_state(log, now)[:2], (True, 120))
         log.append("2026-12-08 22:09:00 [info] Mapping internal session local_a to CLI session y")
         self.assertTrue(mod.app_state(log, now)[2])
-        self.assertEqual(mod.app_state([], now), (None, None, False))
+        self.assertEqual(mod.app_state([], now), (None, None, False, False))
+        log.append("2026-12-08 22:09:30 [info] Session local_a query iterator completed")
+        self.assertFalse(mod.app_state(log, now)[2])
 
-    def test_ready_to_restart_needs_a_settled_sign_in_no_open_turn_and_an_idle_user(self):
+    def app_log(self, *lines, name="main.log"):
         logs = self.app / "logs"
-        logs.mkdir()
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 60))
-        (logs / "main.log").write_text(f"{stamp} [info] [account] Login-state transition (loggedOut: true → false, uuid: a → b)\n",
-                                       encoding="utf-8")
-        self.assertTrue(mod.app_ready_to_restart(logs, idle=lambda: 300))
-        self.assertFalse(mod.app_ready_to_restart(logs, idle=lambda: 30))
-        with open(logs / "main.log", "a", encoding="utf-8") as f:
-            f.write(f"{stamp} [info] Mapping internal session local_z to CLI session q\n")
-        self.assertFalse(mod.app_ready_to_restart(logs, idle=lambda: 300))
-        self.assertFalse(mod.app_ready_to_restart(self.app / "nowhere", idle=lambda: 300))
+        logs.mkdir(exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600))
+        (logs / name).write_text("".join(f"{stamp} [info] {line}\n" for line in lines), encoding="utf-8")
+        return logs
+
+    def blocker(self, logs, idle=300):
+        sessions = self.app / "claude-code-sessions"
+        return mod.restart_blocker(logs, sessions_root=sessions, idle=lambda: idle)
+
+    SIGNED_IN = "[account] Login-state transition (loggedOut: true → false, uuid: a → b)"
+    TURN_DONE = ("Mapping internal session local_z to CLI session q", "[Stop hook] Query completed for session local_z")
+
+    def test_restart_needs_a_settled_sign_in_no_open_turn_and_an_idle_user(self):
+        logs = self.app_log(self.SIGNED_IN, *self.TURN_DONE)
+        self.assertIsNone(self.blocker(logs))
+        self.assertEqual(self.blocker(logs, idle=30), "you are using the Mac")
+        logs = self.app_log(self.SIGNED_IN, *self.TURN_DONE, "Mapping internal session local_z to CLI session q")
+        self.assertEqual(self.blocker(logs), "a Code turn is running")
+        self.assertEqual(self.blocker(self.app / "nowhere"), "you are signed out")
+
+    def test_restart_fails_closed_when_the_log_shows_no_turns(self):
+        logs = self.app_log(self.SIGNED_IN)
+        self.assertIn("no Code turns", self.blocker(logs))
+        logs = self.app_log(self.SIGNED_IN, self.TURN_DONE[1])
+        self.assertIn("no Code turns", self.blocker(logs), "a reworded open line must not pass")
+
+    def test_a_session_file_written_just_now_blocks_the_restart(self):
+        logs = self.app_log(self.SIGNED_IN, *self.TURN_DONE)
+        session = self.app / "claude-code-sessions" / "acct" / "org" / "local_1.json"
+        session.parent.mkdir(parents=True)
+        session.write_text("{}")
+        self.assertIn("changed in the last few minutes", self.blocker(logs))
+        old = time.time() - 600
+        os.utime(session, (old, old))
+        self.assertIsNone(self.blocker(logs))
 
     def test_the_sign_in_line_is_found_in_older_rotated_logs(self):
-        logs = self.app / "logs"
-        logs.mkdir()
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 600))
-        (logs / "main3.log").write_text(f"{stamp} [info] [account] Login-state transition (loggedOut: true → false, uuid: a → b)\n",
-                                        encoding="utf-8")
-        for name in ("main2.log", "main1.log", "main.log"):
-            (logs / name).write_text(f"{stamp} [info] nothing to see\n", encoding="utf-8")
-        self.assertTrue(mod.app_ready_to_restart(logs, idle=lambda: 300))
-        self.assertEqual(len(mod.app_log_lines(logs)), 4)
+        self.app_log(self.SIGNED_IN, name="main3.log")
+        for name in ("main2.log", "main1.log"):
+            self.app_log("nothing to see", name=name)
+        logs = self.app_log(*self.TURN_DONE)
+        self.assertIsNone(self.blocker(logs))
+        self.assertEqual(len(mod.app_log_lines(logs)), 5)
+
+    def test_the_wait_reason_is_logged_once_and_shown_by_check(self):
+        self.wipe_while_running()
+        browser, calls = self.restarter(ready=False)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            browser.run()
+            browser.run()
+        self.assertEqual(out.getvalue().count("browser restore waits: a Code turn is running"), 1)
+        self.assertIn("a restore is waiting (a Code turn is running)", browser.describe())
+        browser.blocker = lambda: "you are using the Mac"
+        with contextlib.redirect_stdout(out):
+            browser.run()
+        self.assertNotIn("using the Mac", out.getvalue(), "a quick change of reason is not logged again")
+        self.assertIn("(you are using the Mac)", browser.describe())
+
+    def test_a_broken_live_jar_keeps_the_snapshot_for_a_retry(self):
+        self.wipe_while_running()
+        self.browser().run()
+        self.jar.write_bytes(b"not a database")
+        self.running = False
+        self.browser().run()
+        self.assertTrue((self.store / "pending").exists())
+        self.assertEqual(len(self.cookies(self.store / "Cookies")), len(SITES) + 1)
+
+    def test_a_bad_snapshot_is_set_aside_not_deleted(self):
+        self.wipe_while_running()
+        self.browser().run()
+        (self.store / "Cookies").write_bytes(b"not a database")
+        self.running = False
+        self.browser().run()
+        self.assertFalse((self.store / "pending").exists())
+        self.assertEqual((self.store / "Cookies.bad").read_bytes(), b"not a database")
+
+    def test_dry_run_leaves_an_old_reopen_marker_alone(self):
+        self.fill_and_snapshot()
+        marker = self.store / "reopen"
+        marker.touch()
+        os.utime(marker, (1000, 1000))
+        self.browser(dry_run=True).run()
+        self.assertTrue(marker.exists())
 
     def test_logs_stop_at_main1_when_main_has_the_sign_in(self):
         logs = self.app / "logs"
@@ -466,6 +532,9 @@ class BrowserTest(unittest.TestCase):
               "59765 /Applications/Claude.app/Contents/MacOS/Claude\n")
         with mock.patch.object(mod.subprocess, "run", return_value=mock.Mock(stdout=ps)):
             self.assertEqual(mod.app_main_pid(), 59765)
+            with mock.patch.object(mod.os, "kill") as kill:
+                mod.quit_app()
+            kill.assert_called_once_with(59765, mod.signal.SIGTERM)
             with mock.patch.object(mod.os, "kill", side_effect=ProcessLookupError):
                 mod.quit_app()
 
