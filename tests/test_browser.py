@@ -408,12 +408,12 @@ class BrowserTest(unittest.TestCase):
             "2026-12-08 22:06:00 [info] Mapping internal session local_a to CLI session y",
             "2026-12-08 22:07:00 [info] [Stop hook] Query completed for session local_a",
         ]
-        self.assertEqual(mod.app_state(log, now), (False, now - mod.log_time(log[1]), False, True))
+        self.assertEqual(mod.app_state(log, now), (False, now - mod.log_time(log[1]), False, True, False))
         log.append("2026-12-08 22:08:00 [info] [account] Login-state transition (loggedOut: true → false, uuid: <none> → b), clearing")
         self.assertEqual(mod.app_state(log, now)[:2], (True, 120))
         log.append("2026-12-08 22:09:00 [info] Mapping internal session local_a to CLI session y")
         self.assertTrue(mod.app_state(log, now)[2])
-        self.assertEqual(mod.app_state([], now), (None, None, False, False))
+        self.assertEqual(mod.app_state([], now), (None, None, False, False, False))
         log.append("2026-12-08 22:09:30 [info] Session local_a query iterator completed")
         self.assertFalse(mod.app_state(log, now)[2])
 
@@ -444,6 +444,71 @@ class BrowserTest(unittest.TestCase):
         self.assertIn("no Code turns", self.blocker(logs))
         logs = self.app_log(self.SIGNED_IN, self.TURN_DONE[1])
         self.assertIn("no Code turns", self.blocker(logs), "a reworded open line must not pass")
+
+    def switch_log(self, *after, signed_in_ago=30):
+        logs = self.app / "logs"
+        logs.mkdir(exist_ok=True)
+        stamp = lambda ago: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - ago))
+        lines = [f"{stamp(900)} [info] Mapping internal session local_old to CLI session q",
+                 f"{stamp(signed_in_ago)} [info] {self.SIGNED_IN}"]
+        lines += [f"{stamp(5)} [info] {line}" for line in after]
+        (logs / "main.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return logs
+
+    def test_right_after_a_switch_claude_restarts_while_you_work(self):
+        session = self.app / "claude-code-sessions" / "acct" / "org" / "local_1.json"
+        session.parent.mkdir(parents=True)
+        session.write_text("{}")
+        logs = self.switch_log()
+        self.assertIsNone(self.blocker(logs, idle=30), "the turn open before the switch was stopped by it")
+        self.assertEqual(self.blocker(logs, idle=5), "you are typing or clicking")
+
+    def test_a_turn_started_after_the_switch_holds_the_restart(self):
+        held = "a Code turn started after the sign-in is running"
+        logs = self.switch_log("Mapping internal session local_new to CLI session r")
+        self.assertEqual(self.blocker(logs, idle=30), held)
+        logs = self.switch_log("Mapping internal session local_new to CLI session r",
+                               "[Stop hook] Query completed for session local_new")
+        self.assertIsNone(self.blocker(logs, idle=30))
+        logs = self.switch_log("Mapping internal session local_old to CLI session q")
+        self.assertEqual(self.blocker(logs, idle=30), held, "a session resumed after the switch")
+
+    def test_a_prompt_just_sent_holds_the_restart_before_its_turn_is_logged(self):
+        logs = self.switch_log("LocalSessions.sendMessage: sessionId=local_new, messageLength=7, imageCount=0")
+        self.assertEqual(self.blocker(logs, idle=30), "a Code turn started after the sign-in is running")
+        logs = self.switch_log("Starting local session local_fresh in /tmp/x")
+        self.assertEqual(self.blocker(logs, idle=30), "a Code turn started after the sign-in is running")
+
+    def test_a_sent_prompt_without_a_turn_stops_counting_after_two_minutes(self):
+        now = time.mktime(time.strptime("2026-12-08 23:00:00", "%Y-%m-%d %H:%M:%S"))
+        log = ["2026-12-08 22:57:00 [info] LocalSessions.sendMessage: sessionId=local_x, messageLength=3"]
+        self.assertFalse(mod.app_state(log, now)[2])
+        self.assertTrue(mod.app_state(log, now - 120)[2])
+        log = ["2026-12-08 22:50:00 [info] Mapping internal session local_x to CLI session y",
+               "2026-12-08 22:51:00 [info] LocalSessions.sendMessage: sessionId=local_x, messageLength=3, priority=next"]
+        self.assertTrue(mod.app_state(log, now)[2], "a message queued into a running turn keeps it open")
+
+    def test_a_clock_set_back_counts_as_just_signed_in(self):
+        logs = self.switch_log(signed_in_ago=-120)
+        self.assertEqual(self.blocker(logs, idle=300), "you just signed in")
+
+    def test_a_turn_opened_while_signed_out_does_not_hold_the_window(self):
+        logs = self.app / "logs"
+        logs.mkdir(exist_ok=True)
+        stamp = lambda ago: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - ago))
+        (logs / "main.log").write_text("\n".join([
+            f"{stamp(60)} [info] [account] Login-state transition (loggedOut: false → true, uuid: a → <none>)",
+            f"{stamp(50)} [info] Mapping internal session local_mid to CLI session q",
+            f"{stamp(30)} [info] {self.SIGNED_IN}",
+        ]) + "\n", encoding="utf-8")
+        self.assertIsNone(self.blocker(logs, idle=30))
+
+    def test_after_the_switch_window_the_quiet_rules_apply_again(self):
+        logs = self.switch_log("Session local_old query iterator completed", *self.TURN_DONE,
+                               signed_in_ago=mod.SWITCH_WINDOW_SECONDS + 60)
+        self.assertEqual(self.blocker(logs, idle=0), "you are using the Mac")
+        logs = self.switch_log(signed_in_ago=10)
+        self.assertEqual(self.blocker(logs, idle=300), "you just signed in")
 
     def test_a_session_file_written_just_now_blocks_the_restart(self):
         logs = self.app_log(self.SIGNED_IN, *self.TURN_DONE)
@@ -520,7 +585,8 @@ class BrowserTest(unittest.TestCase):
         (self.store / "restarts").write_text("2")
         with mock.patch.object(mod, "QUIT_TIMEOUT", 0):
             browser.run()
-        self.assertEqual(len(self.notes), 2)
+        self.assertEqual(len(self.notes), 3)
+        self.assertIn("could not bring back", self.notes[-1])
 
     def test_a_turn_open_for_hours_counts_as_finished(self):
         now = time.mktime(time.strptime("2026-12-08 23:00:00", "%Y-%m-%d %H:%M:%S"))

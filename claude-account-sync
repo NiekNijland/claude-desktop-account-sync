@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 LABEL = "io.github.claude-account-sync"
 INSTALLED_BIN = Path.home() / ".local/bin/claude-account-sync"
 AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -66,6 +66,9 @@ QUIT_TIMEOUT = 120
 USER_IDLE_SECONDS = 120
 REOPEN_WITHIN_SECONDS = 600
 SESSION_ACTIVE_SECONDS = 180
+SWITCH_WINDOW_SECONDS = 300
+SWITCH_IDLE_SECONDS = 20
+TURN_STARTING_SECONDS = 120
 CHROME_EPOCH_OFFSET = 11644473600
 
 
@@ -197,32 +200,39 @@ def log_time(line):
 
 
 TURN_OPEN = re.compile(r"Mapping internal session (local_[\w-]+) to CLI session")
+# A prompt was sent or a session started; its "Mapping" line follows within seconds.
+TURN_STARTING = re.compile(r"LocalSessions\.sendMessage: sessionId=(local_[\w-]+)|Starting local session (local_[\w-]+)")
 TURN_CLOSED = re.compile(r"Query completed for session (local_[\w-]+)|Session (local_[\w-]+) query iterator completed")
 
 
 def app_state(lines, now):
     """From the app's own log: (signed in?, seconds since the last sign-in change, a Code turn is open?,
-    turn lines seen at all?).
+    turn lines seen at all?, a turn started after the last sign-in change is open?).
 
     A turn opens with "Mapping internal session X to CLI session" and closes with
     "Query completed for session X" (or, when stopped, "Session X query iterator
-    completed"). A turn left open for hours counts as closed: an interrupted turn
-    may never log its end.
+    completed"). A sent prompt or a started session counts as opening one for a
+    couple of minutes, until its own "Mapping" line takes over. A turn left open
+    for hours counts as closed: an interrupted turn may never log its end.
     """
-    signed_in, changed_at, opened, closed = None, None, {}, {}
+    signed_in, changed_at, changed_index, opened, closed = None, None, -1, {}, {}
     for index, line in enumerate(lines):
         if "Login-state transition" in line:
             match = re.search(r"loggedOut: \w+ → (\w+)", line)
             if match:
-                signed_in, changed_at = match.group(1) == "false", log_time(line)
+                signed_in, changed_at, changed_index = match.group(1) == "false", log_time(line), index
         elif (match := TURN_OPEN.search(line)):
-            opened[match.group(1)] = (index, log_time(line))
+            opened[match.group(1)] = (index, log_time(line), BUSY_TURN_SECONDS)
+        elif (match := TURN_STARTING.search(line)):
+            session = match.group(1) or match.group(2)
+            if session not in opened or opened[session][0] < closed.get(session, -1):
+                opened[session] = (index, log_time(line), TURN_STARTING_SECONDS)
         elif (match := TURN_CLOSED.search(line)):
             closed[match.group(1) or match.group(2)] = index
-    busy = any(index > closed.get(session, -1) and at is not None and now - at < BUSY_TURN_SECONDS
-               for session, (index, at) in opened.items())
+    still_open = [index for session, (index, at, limit) in opened.items()
+                  if index > closed.get(session, -1) and at is not None and now - at < limit]
     since = None if changed_at is None else now - changed_at
-    return signed_in, since, busy, bool(opened)
+    return signed_in, since, bool(still_open), bool(opened), any(index > changed_index for index in still_open)
 
 
 def app_log_lines(log_dir):
@@ -253,16 +263,22 @@ def session_recently_written(sessions_root):
 def restart_blocker(log_dir=APP_LOG_DIR, sessions_root=DEFAULT_ROOT, idle=user_idle_seconds):
     """Why Claude may not be restarted now, or None when it may.
 
-    It fails closed: a log without any turn lines (reworded by an app update?)
-    blocks the restart instead of letting it interrupt a turn.
+    Right after a sign-in (an account switch, which already stops every
+    session) it only waits for turns started since; later it also waits for
+    quiet sessions and an idle user. It fails closed: a log without any turn
+    lines (reworded by an app update?) blocks the restart.
     """
-    signed_in, since, busy, seen_turns = app_state(app_log_lines(log_dir), time.time())
+    signed_in, since, busy, seen_turns, busy_since_switch = app_state(app_log_lines(log_dir), time.time())
     if not signed_in:
         return "you are signed out"
     if since is None or since < LOGIN_SETTLE_SECONDS:
         return "you just signed in"
     if not seen_turns:
         return "the app log shows no Code turns, so it cannot tell whether one is running"
+    if since <= SWITCH_WINDOW_SECONDS:
+        if busy_since_switch:
+            return "a Code turn started after the sign-in is running"
+        return "you are typing or clicking" if idle() < SWITCH_IDLE_SECONDS else None
     if busy:
         return "a Code turn is running"
     if session_recently_written(sessions_root):
@@ -495,6 +511,7 @@ class BrowserSync:
         """Quit the app, merge the snapshot, open the app again."""
         count = self.restart_count() + 1
         say(f"restarting Claude to bring back the browser logins (attempt {count} of {MAX_RESTARTS})")
+        self.notify("Claude restarts now to bring back the browser logins.")
         self.restarts.write_text(str(count))
         self.last_restart.touch()
         self.reopen.touch()
@@ -531,7 +548,7 @@ class BrowserSync:
                 return
             self.pending.touch()
             self.notify("Browser logins were cleared by the account switch. Claude restarts by itself to bring them "
-                        "back once you are signed in and no session is busy.")
+                        "back about half a minute after you sign in again, as soon as you pause for a moment.")
         if self.dry_run:
             return
         deadline = time.monotonic() + self.wait
