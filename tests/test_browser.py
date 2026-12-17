@@ -318,6 +318,10 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(calls, ["quit", "open"])
         self.assertEqual(len(self.cookies()), len(SITES))
         self.assertFalse((self.store / "pending").exists())
+        self.assertIn("No need to import them from Chrome", self.notes[-1])
+        kept = self.store / "Cookies.restored"
+        self.assertEqual(len(self.cookies(kept)), len(self.cookies(self.store / "Cookies")))
+        self.assertEqual(kept.stat().st_mode & 0o777, 0o600)
 
     def test_no_restart_while_signed_out_or_a_session_is_busy(self):
         self.wipe_while_running()

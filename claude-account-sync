@@ -34,7 +34,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 DEFAULT_ROOT = Path.home() / "Library/Application Support/Claude/claude-code-sessions"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 LABEL = "io.github.claude-account-sync"
 INSTALLED_BIN = Path.home() / ".local/bin/claude-account-sync"
 AGENT_PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -326,6 +326,7 @@ class BrowserSync:
         self.waiting = self.store / "waiting"
         self.waiting_logged = self.store / "waiting-logged"
         self.bad_snapshot = self.store / "Cookies.bad"
+        self.restored = self.store / "Cookies.restored"
         self.lock_path = app_dir / f".{BROWSER_STORE}.lock"
         self.dry_run = dry_run
         self.verbose = verbose
@@ -468,7 +469,13 @@ class BrowserSync:
             warn(f"could not restore the browser cookies yet: {error}; trying again next round")
             return
         say(f"restored {count} browser cookies")
+        try:
+            self.copy_db(self.snapshot, self.restored)
+        except (OSError, sqlite3.Error) as error:
+            warn(f"could not keep a copy of the restored cookies: {error}")
         self.clear_pending()
+        self.notify("Your browser logins are back. No need to import them from Chrome: that would replace them "
+                    "with Chrome's older ones.")
 
     def restart_count(self):
         try:
